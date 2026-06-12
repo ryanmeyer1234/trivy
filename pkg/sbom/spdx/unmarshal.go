@@ -1,17 +1,12 @@
 package spdx
 
 import (
-	"bytes"
+	"encoding/json"
 	"fmt"
 	"io"
 	"strings"
 
 	"github.com/package-url/packageurl-go"
-	"github.com/samber/lo"
-	"github.com/spdx/tools-golang/json"
-	"github.com/spdx/tools-golang/spdx"
-	"github.com/spdx/tools-golang/spdx/v2/common"
-	"github.com/spdx/tools-golang/tagvalue"
 	"golang.org/x/xerrors"
 
 	"github.com/aquasecurity/trivy/pkg/digest"
@@ -19,11 +14,64 @@ import (
 	"github.com/aquasecurity/trivy/pkg/sbom/core"
 )
 
+// Local SPDX 2.x document model (subset used by Trivy).
+type spdxChecksum struct {
+	Algorithm string `json:"algorithm"`
+	Value     string `json:"checksumValue"`
+}
+
+type spdxExternalRef struct {
+	Category string `json:"referenceCategory"`
+	RefType  string `json:"referenceType"`
+	Locator  string `json:"referenceLocator"`
+}
+
+type spdxAnnotation struct {
+	Comment string `json:"comment"`
+}
+
+type spdxFile struct {
+	SPDXID    string         `json:"SPDXID"`
+	FileName  string         `json:"fileName"`
+	Checksums []spdxChecksum `json:"checksums"`
+}
+
+type spdxPackage struct {
+	SPDXID           string            `json:"SPDXID"`
+	Name             string            `json:"name"`
+	Version          string            `json:"versionInfo"`
+	LicenseDeclared  string            `json:"licenseDeclared"`
+	SourceInfo       string            `json:"sourceInfo"`
+	ExternalRefs     []spdxExternalRef `json:"externalRefs"`
+	Checksums        []spdxChecksum    `json:"checksums"`
+	Annotations      []spdxAnnotation  `json:"annotations"`
+	AttributionTexts []string          `json:"attributionTexts"`
+	Files            []spdxFile        `json:"files"`
+}
+
+type spdxRelationship struct {
+	SPDXElementID      string `json:"spdxElementId"`
+	RelatedSPDXElement string `json:"relatedSpdxElement"`
+	Type               string `json:"relationshipType"`
+}
+
+type spdxCreationInfo struct {
+	Creators []string `json:"creators"`
+}
+
+type spdxDocument struct {
+	SPDXID        string             `json:"SPDXID"`
+	CreationInfo  *spdxCreationInfo  `json:"creationInfo"`
+	Packages      []spdxPackage      `json:"packages"`
+	Files         []spdxFile         `json:"files"`
+	Relationships []spdxRelationship `json:"relationships"`
+}
+
 type SPDX struct {
 	*core.BOM
 
 	trivySBOM bool
-	pkgFiles  map[common.ElementID]core.File
+	pkgFiles  map[string]core.File
 }
 
 func NewTVDecoder(r io.Reader) *TVDecoder {
@@ -34,21 +82,9 @@ type TVDecoder struct {
 	r io.Reader
 }
 
-func (tv *TVDecoder) Decode(v any) error {
-	spdxDocument, err := tagvalue.Read(tv.r)
-	if err != nil {
-		return xerrors.Errorf("failed to load tag-value spdx: %w", err)
-	}
-
-	a, ok := v.(*SPDX)
-	if !ok {
-		return xerrors.Errorf("invalid struct type tag-value decoder needed SPDX struct")
-	}
-	if err = a.unmarshal(spdxDocument); err != nil {
-		return xerrors.Errorf("failed to unmarshal spdx: %w", err)
-	}
-
-	return nil
+func (tv *TVDecoder) Decode(_ any) error {
+	// Tag-value SPDX input is not supported by this build.
+	return xerrors.New("tag-value SPDX input is not supported")
 }
 
 func (s *SPDX) UnmarshalJSON(b []byte) error {
@@ -56,107 +92,91 @@ func (s *SPDX) UnmarshalJSON(b []byte) error {
 		s.BOM = core.NewBOM(core.Options{})
 	}
 
-	spdxDocument, err := json.Read(bytes.NewReader(b))
-	if err != nil {
+	var doc spdxDocument
+	if err := json.Unmarshal(b, &doc); err != nil {
 		return xerrors.Errorf("failed to load spdx json: %w", err)
 	}
 
-	if err = s.unmarshal(spdxDocument); err != nil {
+	if err := s.unmarshal(&doc); err != nil {
 		return xerrors.Errorf("failed to unmarshal spdx: %w", err)
 	}
 	return nil
 }
 
-func (s *SPDX) unmarshal(spdxDocument *spdx.Document) error {
-	s.trivySBOM = s.isTrivySBOM(spdxDocument)
+func (s *SPDX) unmarshal(doc *spdxDocument) error {
+	s.trivySBOM = s.isTrivySBOM(doc)
 
 	if s.pkgFiles == nil {
-		s.pkgFiles = make(map[common.ElementID]core.File)
+		s.pkgFiles = make(map[string]core.File)
 	}
 
 	// Parse files and find file paths for packages
-	s.parseFiles(spdxDocument)
+	s.parseFiles(doc)
 
 	// Convert all SPDX packages into Trivy components
-	components, err := s.parsePackages(spdxDocument)
+	components, err := s.parsePackages(doc)
 	if err != nil {
 		return xerrors.Errorf("package parse error: %w", err)
 	}
 
 	// Parse relationships and build the dependency graph
-	for _, rel := range spdxDocument.Relationships {
-		// Skip the DESCRIBES relationship.
-		if rel.Relationship == common.TypeRelationshipDescribe || rel.Relationship == "DESCRIBE" {
+	for _, rel := range doc.Relationships {
+		if rel.Type == "DESCRIBES" || rel.Type == "DESCRIBE" {
 			continue
 		}
 
-		compA, ok := components[rel.RefA.ElementRefID]
-		if !ok { // Skip if parent is not Package
+		compA, ok := components[rel.SPDXElementID]
+		if !ok {
 			continue
 		}
-
-		compB, ok := components[rel.RefB.ElementRefID]
-		if !ok { // Skip if child is not Package
+		compB, ok := components[rel.RelatedSPDXElement]
+		if !ok {
 			continue
 		}
-
-		s.BOM.AddRelationship(compA, compB, s.parseRelationshipType(rel.Relationship))
+		s.BOM.AddRelationship(compA, compB, s.parseRelationshipType(rel.Type))
 	}
 
 	return nil
 }
 
-// parseFiles parses Relationships and finds filepaths for packages
-func (s *SPDX) parseFiles(spdxDocument *spdx.Document) {
-	fileSPDXIdentifierMap := lo.SliceToMap(spdxDocument.Files, func(file *spdx.File) (common.ElementID, *spdx.File) {
-		return file.FileSPDXIdentifier, file
-	})
+func (s *SPDX) parseFiles(doc *spdxDocument) {
+	fileMap := make(map[string]spdxFile)
+	for _, f := range doc.Files {
+		fileMap[f.SPDXID] = f
+	}
 
-	for _, rel := range spdxDocument.Relationships {
-		if rel.Relationship != common.TypeRelationshipContains && rel.Relationship != "CONTAIN" {
-			// Skip the DESCRIBES relationship.
+	for _, rel := range doc.Relationships {
+		if rel.Type != "CONTAINS" && rel.Type != "CONTAIN" {
 			continue
 		}
-
-		// hasFiles field is deprecated
-		// https://github.com/spdx/tools-golang/issues/171
-		// hasFiles values converted in Relationships
-		// https://github.com/spdx/tools-golang/pull/201
-		if isFile(rel.RefB.ElementRefID) {
-			file, ok := fileSPDXIdentifierMap[rel.RefB.ElementRefID]
-			if ok {
-				// Save filePaths for packages
-				// Insert filepath will be later
-				s.pkgFiles[rel.RefA.ElementRefID] = core.File{
+		if isFile(rel.RelatedSPDXElement) {
+			if file, ok := fileMap[rel.RelatedSPDXElement]; ok {
+				s.pkgFiles[rel.SPDXElementID] = core.File{
 					Path:    file.FileName,
 					Digests: s.unmarshalChecksums(file.Checksums),
 				}
 			}
-			continue
 		}
 	}
 }
 
-func (s *SPDX) parsePackages(spdxDocument *spdx.Document) (map[common.ElementID]*core.Component, error) {
-	// Find a root package
-	var rootID common.ElementID
-	for _, rel := range spdxDocument.Relationships {
-		if rel.RefA.ElementRefID == DocumentSPDXIdentifier && rel.Relationship == RelationShipDescribe {
-			rootID = rel.RefB.ElementRefID
+func (s *SPDX) parsePackages(doc *spdxDocument) (map[string]*core.Component, error) {
+	var rootID string
+	for _, rel := range doc.Relationships {
+		if rel.SPDXElementID == "SPDXRef-DOCUMENT" && rel.Type == "DESCRIBES" {
+			rootID = rel.RelatedSPDXElement
 			break
 		}
 	}
 
-	// Convert packages into components
-	components := make(map[common.ElementID]*core.Component)
-	for _, pkg := range spdxDocument.Packages {
-		component, err := s.parsePackage(*pkg)
+	components := make(map[string]*core.Component)
+	for _, pkg := range doc.Packages {
+		component, err := s.parsePackage(pkg)
 		if err != nil {
 			return nil, xerrors.Errorf("failed to parse package: %w", err)
 		}
-		components[pkg.PackageSPDXIdentifier] = component
-
-		if pkg.PackageSPDXIdentifier == rootID {
+		components[pkg.SPDXID] = component
+		if pkg.SPDXID == rootID {
 			component.Root = true
 		}
 		s.BOM.AddComponent(component)
@@ -164,89 +184,72 @@ func (s *SPDX) parsePackages(spdxDocument *spdx.Document) (map[common.ElementID]
 	return components, nil
 }
 
-func (s *SPDX) parsePackage(spdxPkg spdx.Package) (*core.Component, error) {
+func (s *SPDX) parsePackage(pkg spdxPackage) (*core.Component, error) {
 	var err error
 	component := &core.Component{
-		Type:    s.parseType(spdxPkg),
-		Name:    spdxPkg.PackageName,
-		Version: spdxPkg.PackageVersion,
+		Type:    s.parseType(pkg),
+		Name:    pkg.Name,
+		Version: pkg.Version,
 	}
 
-	// PURL
-	if component.PkgIdentifier.PURL, err = s.parseExternalReferences(spdxPkg.PackageExternalReferences); err != nil {
+	if component.PkgIdentifier.PURL, err = s.parseExternalReferences(pkg.ExternalRefs); err != nil {
 		return nil, xerrors.Errorf("external references error: %w", err)
 	}
 
-	// License
-	if spdxPkg.PackageLicenseDeclared != "NONE" {
-		component.Licenses = strings.Split(spdxPkg.PackageLicenseDeclared, ",")
+	if pkg.LicenseDeclared != "NONE" && pkg.LicenseDeclared != "" {
+		component.Licenses = strings.Split(pkg.LicenseDeclared, ",")
 	}
 
-	// Source package
-	if strings.HasPrefix(spdxPkg.PackageSourceInfo, SourcePackagePrefix) {
-		srcPkgName := strings.TrimPrefix(spdxPkg.PackageSourceInfo, fmt.Sprintf("%s: ", SourcePackagePrefix))
+	const sourcePackagePrefix = "built package from"
+	if strings.HasPrefix(pkg.SourceInfo, sourcePackagePrefix) {
+		srcPkgName := strings.TrimPrefix(pkg.SourceInfo, fmt.Sprintf("%s: ", sourcePackagePrefix))
 		component.SrcName, component.SrcVersion, _ = strings.Cut(srcPkgName, " ")
 	}
 
-	// Files
 	var file core.File
-	// Take filePath + digest from Files components
-	if f, ok := s.pkgFiles[spdxPkg.PackageSPDXIdentifier]; ok {
+	if f, ok := s.pkgFiles[pkg.SPDXID]; ok {
 		file = f
-		// Take filePath + digest from Package.Files (old format)
-	} else if len(spdxPkg.Files) > 0 {
-		spdxFile := spdxPkg.Files[0] // Take the first file name
+	} else if len(pkg.Files) > 0 {
+		spdxFile := pkg.Files[0]
 		file = core.File{
 			Path:    spdxFile.FileName,
 			Digests: s.unmarshalChecksums(spdxFile.Checksums),
 		}
-		// Take digest from Package.Checksums
-	} else if len(spdxPkg.PackageChecksums) > 0 {
-		file.Digests = s.unmarshalChecksums(spdxPkg.PackageChecksums)
+	} else if len(pkg.Checksums) > 0 {
+		file.Digests = s.unmarshalChecksums(pkg.Checksums)
 	}
-
 	if !file.IsEmpty() {
 		component.Files = append(component.Files, file)
 	}
 
-	// Trivy stores properties in Annotations
-	// But previous versions stored properties in AttributionTexts
-	// So we need to check both cases to maintain backward compatibility
 	var props []string
-	if len(spdxPkg.Annotations) > 0 {
-		for _, annotation := range spdxPkg.Annotations {
-			props = append(props, annotation.AnnotationComment)
+	if len(pkg.Annotations) > 0 {
+		for _, annotation := range pkg.Annotations {
+			props = append(props, annotation.Comment)
 		}
-	} else if len(spdxPkg.PackageAttributionTexts) > 0 {
-		for _, attr := range spdxPkg.PackageAttributionTexts {
-			props = append(props, attr)
-		}
+	} else if len(pkg.AttributionTexts) > 0 {
+		props = append(props, pkg.AttributionTexts...)
 	}
 	for _, prop := range props {
 		k, v, ok := strings.Cut(prop, ": ")
 		if !ok {
 			continue
 		}
-		component.Properties = append(component.Properties, core.Property{
-			Name:  k,
-			Value: v,
-		})
+		component.Properties = append(component.Properties, core.Property{Name: k, Value: v})
 	}
 
-	// For backward-compatibility
-	// Older Trivy versions put the file path in "sourceInfo" and the package type in "name".
-	if s.trivySBOM && component.Type == core.TypeApplication && spdxPkg.PackageSourceInfo != "" {
-		component.Name = spdxPkg.PackageSourceInfo
+	if s.trivySBOM && component.Type == core.TypeApplication && pkg.SourceInfo != "" {
+		component.Name = pkg.SourceInfo
 		component.Properties = append(component.Properties, core.Property{
 			Name:  core.PropertyType,
-			Value: spdxPkg.PackageName,
+			Value: pkg.Name,
 		})
 	}
 
 	return component, nil
 }
 
-func (s *SPDX) unmarshalChecksums(checksums []spdx.Checksum) []digest.Digest {
+func (s *SPDX) unmarshalChecksums(checksums []spdxChecksum) []digest.Digest {
 	if checksums == nil {
 		return nil
 	}
@@ -254,16 +257,16 @@ func (s *SPDX) unmarshalChecksums(checksums []spdx.Checksum) []digest.Digest {
 	for _, h := range checksums {
 		var alg digest.Algorithm
 		switch h.Algorithm {
-		case common.SHA1:
+		case "SHA1":
 			alg = digest.SHA1
-		case common.SHA256:
+		case "SHA256":
 			alg = digest.SHA256
-		case common.SHA512:
+		case "SHA512":
 			alg = digest.SHA512
-		case common.MD5:
+		case "MD5":
 			alg = digest.MD5
 		default:
-			log.Warn("Unsupported hash algorithm", log.String("algorithm", string(h.Algorithm)))
+			log.Warn("Unsupported hash algorithm", log.String("algorithm", h.Algorithm))
 			continue
 		}
 		digests = append(digests, digest.NewDigestFromString(alg, h.Value))
@@ -271,40 +274,37 @@ func (s *SPDX) unmarshalChecksums(checksums []spdx.Checksum) []digest.Digest {
 	return digests
 }
 
-func (s *SPDX) parseType(pkg spdx.Package) core.ComponentType {
-	id := string(pkg.PackageSPDXIdentifier)
+func (s *SPDX) parseType(pkg spdxPackage) core.ComponentType {
 	switch {
-	case strings.HasPrefix(id, ElementOperatingSystem):
+	case strings.HasPrefix(pkg.SPDXID, "SPDXRef-OperatingSystem"):
 		return core.TypeOS
-	case strings.HasPrefix(id, ElementApplication):
+	case strings.HasPrefix(pkg.SPDXID, "SPDXRef-Application"):
 		return core.TypeApplication
-	case strings.HasPrefix(id, ElementPackage):
+	case strings.HasPrefix(pkg.SPDXID, "SPDXRef-Package"):
 		return core.TypeLibrary
 	default:
-		return core.TypeLibrary // unknown is handled as a library
+		return core.TypeLibrary
 	}
 }
 
 func (s *SPDX) parseRelationshipType(rel string) core.RelationshipType {
 	switch rel {
-	case common.TypeRelationshipDescribe:
+	case "DESCRIBES":
 		return core.RelationshipDescribes
-	case common.TypeRelationshipContains, "CONTAIN":
+	case "CONTAINS", "CONTAIN":
 		return core.RelationshipContains
-	case common.TypeRelationshipDependsOn:
+	case "DEPENDS_ON":
 		return core.RelationshipDependsOn
 	default:
 		return core.RelationshipContains
 	}
 }
 
-func (s *SPDX) parseExternalReferences(refs []*spdx.PackageExternalReference) (*packageurl.PackageURL, error) {
+func (s *SPDX) parseExternalReferences(refs []spdxExternalRef) (*packageurl.PackageURL, error) {
 	for _, ref := range refs {
-		// Extract the package information from PURL
-		if ref.RefType != RefTypePurl || ref.Category != CategoryPackageManager {
+		if ref.RefType != "purl" || ref.Category != "PACKAGE-MANAGER" {
 			continue
 		}
-
 		packageURL, err := packageurl.FromString(ref.Locator)
 		if err != nil {
 			return nil, xerrors.Errorf("failed to parse purl from string: %w", err)
@@ -314,19 +314,19 @@ func (s *SPDX) parseExternalReferences(refs []*spdx.PackageExternalReference) (*
 	return nil, nil
 }
 
-func (s *SPDX) isTrivySBOM(spdxDocument *spdx.Document) bool {
-	if spdxDocument == nil || spdxDocument.CreationInfo == nil || spdxDocument.CreationInfo.Creators == nil {
+func (s *SPDX) isTrivySBOM(doc *spdxDocument) bool {
+	if doc == nil || doc.CreationInfo == nil || doc.CreationInfo.Creators == nil {
 		return false
 	}
-
-	for _, c := range spdxDocument.CreationInfo.Creators {
-		if c.CreatorType == "Tool" && strings.HasPrefix(c.Creator, "trivy") {
+	for _, c := range doc.CreationInfo.Creators {
+		// Creators are formatted like "Tool: trivy-0.x.y"
+		if strings.HasPrefix(c, "Tool: trivy") || strings.HasPrefix(c, "Tool:trivy") {
 			return true
 		}
 	}
 	return false
 }
 
-func isFile(elementID spdx.ElementID) bool {
-	return strings.HasPrefix(string(elementID), ElementFile)
+func isFile(elementID string) bool {
+	return strings.HasPrefix(elementID, "SPDXRef-File")
 }
